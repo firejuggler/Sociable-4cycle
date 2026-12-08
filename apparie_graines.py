@@ -708,6 +708,7 @@ def G_des_paires(fichiers, gmin, gmax):
     """[(G, nombre de paires)] : parties communes exactes (memes premiers, memes exposants) des paires."""
     import gzip
     compte = {}
+    seuls = 0
     for path in fichiers:
         prev = None
         # lecture BRUTE : seule la factorisation (apres « = ») sert, et elle figure telle quelle dans tous les
@@ -720,7 +721,13 @@ def G_des_paires(fichiers, gmin, gmax):
                 if l.startswith("!"):
                     l = l[1:]                          # FZ : ligne d'origine gardee telle quelle
                 if "=" not in l or not MEMBRE.match(l):
-                    continue                           # pas un membre (ex. credits « -=[SG]=- » : decalait les paires)
+                    # pas un membre (ligne vide, en-tete, credits « -=[SG]=- »). Les deux membres d'une paire
+                    # se suivent : un membre reste seul ici est abandonne, pour que les paires suivantes ne
+                    # soient pas decalees d'une ligne jusqu'a la fin du fichier.
+                    if prev is not None:
+                        seuls += 1
+                        prev = None
+                    continue
                 if prev is None:
                     prev = l
                     continue
@@ -730,7 +737,11 @@ def G_des_paires(fichiers, gmin, gmax):
                 k = "*".join(sorted(j1 & j2, key=lambda t: int(t.split("^")[0])))
                 if k:
                     compte[k] = compte.get(k, 0) + 1
+        if prev is not None:
+            seuls += 1
         print(f"  {path} lu : {len(compte):,} parties communes distinctes", flush=True)
+    if seuls:
+        print(f"  [!] {seuls:,} ligne(s) membre sans partenaire, ignoree(s)", flush=True)
     deja = set()
     if os.path.exists("G_catalogue.txt"):
         deja = {B.val(B.parse(l.split()[0])) for l in open("G_catalogue.txt") if l.strip()}
@@ -886,7 +897,9 @@ def main():
         cle += f",deja={int(args.u_deja)}"
         cles.append(cle)
     if args.etendu:                                    # run a part : n'interfere pas avec l'avancement normal
-        cle += f",etendu={args.etendu},vq={int(args.etendu_max)}"
+        # dom=2 : domaine du noyau « 192 bits » (borne de v*q par G plus large qu'avant). Les G notes sans ce
+        # champ ont ete explores avec l'ancienne borne, plus basse pour les gros G : ils sont refaits.
+        cle += f",etendu={args.etendu},vq={int(args.etendu_max)},dom=2"
         if args.etendu_lisse:
             cle += f",lisse={args.etendu_lisse}"
         if args.etendu_premiers:
@@ -965,7 +978,7 @@ def main():
               flush=True)
         globals()["_GPU"] = None                           # rechargee dans chaque processus (CUDA apres fork)
     init(params)
-    ncyc = nin = ninc = nerr = nfaits = 0
+    ncyc = nin = ninc = nerr = nfaits = nhors = 0
     f_inc = args.out + ".incomplets"
     deja_inc = {l.strip() for l in open(f_inc)} if os.path.exists(f_inc) else set()
     total = {}
@@ -983,6 +996,10 @@ def main():
                 print(f"\n  [!] G = {g} : {message} -> {args.out}.erreurs", flush=True)
                 with open(args.out + ".erreurs", "a", encoding="utf-8") as fe:
                     fe.write(f"{g}\t{message}\n")
+            elif st.get("hors_noyau"):                 # --etendu : G (ou un de ses lots) hors du domaine du noyau,
+                nhors += 1                             # donc pas explore en entier : pas note dans .faits
+                with open(args.out + ".hors_noyau", "a", encoding="utf-8") as fh_:
+                    fh_.write(g + "\n")
             elif not st.get("incomplet") and not st.get("emax_borne"):
                 with open(f_faits, "a", encoding="utf-8") as ff:     # G entierement explore avec ces parametres
                     ff.write(f"{cle}\t{g}\n")
@@ -1021,6 +1038,7 @@ def main():
           + f", {ncyc} cycle(s) nouveaux dans {args.out}"
           + (f", dont {nin} ABSENT(S) de {' '.join(args.connus)}" if connus else "")
           + (f" ; {ninc} G coupe(s) par le budget -> {args.out}.incomplets" if ninc else "")
+          + (f" ; {nhors} G hors du domaine du noyau -> {args.out}.hors_noyau" if nhors else "")
           + (f" ; {nerr} G en erreur -> {args.out}.erreurs" if nerr else "")
           + f" ; {time.time() - t0:.0f} s")
     print("statistiques :", total)

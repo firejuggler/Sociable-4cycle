@@ -183,10 +183,12 @@ uses the standard C path.
 The kernel (`apparie_gpu.cu`, same code for the GPU and the OpenMP CPU build) works in 64/128-bit
 integers. A `G` is handled by the kernel when
 
-- `G < 2^44 ≈ 1.76 · 10^13` and `sigma(G) < 2^46`;
+- `G < 2^63` and `sigma(G) < 2^63` (signed 64-bit integers in the kernel);
 - with `bG, bS, bu, bs` the bit lengths of `G`, `sigma(G)`, the largest `u` and the largest `sigma(u)`:
-  `bu + bs + max(bG+bu, bS+bs) <= 125`, `bG + bs + 2·bu + 1 <= 125`, `bu <= 31`, `bs <= 33`.
-  In practice `--u` can go well beyond `2^24` for small `G` (`3 · 10^7` and `6 · 10^7` have been used).
+  `bs + max(bG+bu, bS+bs) <= 125`, `bG + bs + bu + 1 <= 125`, `bu <= 31`, `bs <= 33`.
+  `alpha` and `beta` fit in 128 bits; `X = u0·beta + alpha·u2` is carried on 192 bits when needed, and
+  pairs with `alpha >= 2^96` (large `G`) are handled in the kernel (at most a few `p` each).
+  In practice every `G < 2^63` is accepted at `u = 10^7` and `u = 3 · 10^7`.
 
 **Hybrid mode.** `E <= K · G^2 / sigma(G)` no longer has to fit in 63 bits. When that bound reaches
 `2^63` (about `G > 1.7 · 10^12` with `K = 1e7`), the kernel tests `E < 2^63` in 64-bit arithmetic and
@@ -240,26 +242,27 @@ heuristics, not mathematical guarantees.
 
 - Prefer odd `G`. Even values have not produced cycles in the runs so far.
 - A useful range is `1.85 <= sigma(G)/G < 2`. Below `1.85`, the yield has been roughly halved.
-- Most cycles come from `G` between about `10^5` and `10^8`, but larger `G` (up to `2^44`) are now
-  cheap at `u = 10^7` and also produce cycles.
+- Most cycles come from `G` between about `10^5` and `10^8`, but larger `G` (up to about `2^62`) are
+  cheap at `u = 10^7` and also produce cycles (the `2^44`–`2^62` range has been productive).
 - Start with exact common parts of known cycles and their one-change variants. Variants involving two
   changes have yielded much less.
 - A ratio near `2` makes the number of candidate pairs grow; such `G` are slow but productive.
 
 ### Size and arithmetic limits
 
-- Up to `2^44 ≈ 1.76 · 10^13` the GPU handles `G` completely (hybrid mode above about `1.7 · 10^12`).
-  With `u = 10^7`, a `G` near `10^13` takes a few seconds, and this range has produced a cycle
-  (`G = 3^6·5^2·547·701·1093`).
-- Above `2^44`, or when `sigma(G) >= 2^46`, the kernel rejects `G` and the CPU C path is used instead;
-  this can be about 100 times slower.
+- Up to `2^63` the GPU handles `G` completely (hybrid mode above about `1.7 · 10^12`: the `p` with
+  `E >= 2^63` are tested on 128 bits and re-checked on the CPU). With `u = 10^7`, a `G` between `2^44`
+  and `2^62` takes about 2 seconds.
+- When `G >= 2^63` or `sigma(G) >= 2^63`, the kernel rejects `G` and the CPU C path is used instead;
+  this can be about 100 times slower. In `--etendu` mode such a `G` is not explored at all: it is
+  listed in `<out>.hors_noyau` and not recorded in `.faits`.
 
 ### Choosing `u`
 
 | `u` | Practical range for `G` |
 |---:|---|
 | `10^6` | Fast for every `G` the kernel accepts. |
-| `10^7` | Fine up to `2^44`; a few seconds per `G` near `10^13`. |
+| `10^7` | Fine for every `G < 2^63`; about 2 seconds per `G` above `2^44`. |
 | `3 · 10^7` | Best yield so far; prefer `G < 10^8`. Small `G` are the slow ones (more pairs). |
 | `6 · 10^7` | About 4 times the cost of `3 · 10^7`; set `--budget` explicitly. |
 
@@ -270,7 +273,7 @@ above the previous limit, so re-running productive `G` at a larger `u` finds new
 ### Suggested default filters
 
 For candidate lists, a reasonable starting point is odd `G` with
-`1.85 <= sigma(G)/G < 2`, `G < 2^44` when `u = 10^7`, and `G < 10^8` when `u = 3 · 10^7`.
+`1.85 <= sigma(G)/G < 2`, `G < 2^63` when `u = 10^7`, and `G < 10^8` when `u = 3 · 10^7`.
 Do not cut the ratio below `2`: the `G` closest to `2` have been the most productive, even though
 they are the slowest.
 

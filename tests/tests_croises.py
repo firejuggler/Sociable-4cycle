@@ -4,7 +4,7 @@
 A lancer depuis le dossier des scripts (celui de apparie_graines.py), avec sociable.txt present :
     python3 tests/tests_croises.py                 (environ 5 a 10 minutes sur CPU)
     python3 tests/tests_croises.py --gpu ./libapparie_gpu.so   (ajoute le noyau GPU aux comparaisons)
-    python3 tests/tests_croises.py --rapide        (sections 1 et 2 seulement, ~1 minute)
+    python3 tests/tests_croises.py --rapide        (sections 1, 2 et 5 seulement, ~1 minute)
 
 1. Arithmetique du noyau contre les entiers Python (valeurs aleatoires ET aux bornes) :
    redc, redc128, mr128, div_petit, div_petit64, mul64x32, premier64.
@@ -15,6 +15,9 @@ A lancer depuis le dossier des scripts (celui de apparie_graines.py), avec socia
    (AG_TEST_CAP) ; partition --u-deja (les deux moities redonnent le run complet).
 4. Rappel sur le catalogue : chaque 4-cycle de sociable.txt de la forme a1 = G*u0*p, a2 = G*u2 avec
    u0, u2 <= U, p >= P0 et E <= Emax doit etre retrouve. C'est le test qui detecte un faux negatif.
+5. Grands G (X = u0*beta + alpha*u2 sur 192 bits, alpha >= 2^96, sigma(G) >= 2^62) : reductions xred64 /
+   xred128 et mul128x64 contre Python, couples tires au hasard et couples CONNUS pour emettre un p
+   (cas positifs), contre la reference Python. Table sigma jusqu'a 10^7 (~10 s, 80 Mo).
 Code de sortie 0 si tout passe, 1 sinon.
 """
 import argparse, ctypes, math, os, random, re, subprocess, sys, tempfile, time
@@ -435,7 +438,7 @@ def section5(L, nom, ncouples=4000):
     u = np.arange(1, U + 1); y = u / sg[1:]; o = np.argsort(y); ys, us = y[o], u[o]
     Gs = ["3^10*5*23*179*3851", "3^6*5*23*29*137*547*1093", "3^4*5*11^4*179*241*3221", "3^2*7^4*11*13*467*2801",
           "3^6*7*17*41*137*547*1093", "3^10*5*23*107*269*3851", "3^2*7^2*13^2*19*61^2*97*1861",
-          "3^6*5*11*17*23*137*547*1093", "3^10*11*13*17*23*107*269*3851*2689",
+          "3^6*5*11*17*23*137*547*1093", "3^10*5*23*89*107*3203*3851",
           "3^10*23*3851*5*29391701", "3^10*23*3851*5*11021887", "3^10*23*3851*5*44087591", "3^10*23*3851*5*29*1520287",
           "3^10*23*3851*5*107*412037", "3^10*23*3851*5*29*380071", "3^10*11*17*23*67*107*401*3851"]
     buf = (u64 * 4096)(); nt = u64()
@@ -483,6 +486,37 @@ def section5(L, nom, ncouples=4000):
         verifie(sorted(emis) == sorted(ref), f"{nom} grand couple G={gtxt} u0={u0} u2={u2} P0={P0} : noyau {emis} / reference {ref}")
         verifie(nt.value == ntr, f"{nom} grand couple G={gtxt} u0={u0} u2={u2} : p testes {nt.value} / reference {ntr}")
         ncomp += 1; nemis += len(ref)
+    # Cas positifs : couples connus pour emettre un p (trouves par recherche hors ligne avec le noyau, K = 1e7,
+    # maxp = 200). Sans eux, tous les couples tires au hasard ci-dessus attendent une liste vide, et une
+    # regression qui n'emettrait plus rien passerait. Les quatre derniers ont |X| >= 2^127 (X sur 192 bits).
+    # (Aucun couple emetteur avec alpha >= 2^96 n'a ete trouve sur ~2e7 essais : ce cas reste sans positif.)
+    POSITIFS = [("3^10*11*17*23*67*107*401*3851", 459667, 58589, 1000), ("3^10*11*17*23*67*107*401*3851", 99491, 127727, 1000),
+                ("3^10*5*23*89*107*3203*3851", 53213, 530647, 1000), ("3^10*5*23*89*107*3203*3851", 158321, 846899, 1000),
+                ("3^10*7^2*23*41*83*107*3851", 230011, 336991, 1000), ("3^10*7^2*23*41*83*107*3851", 218257, 63221, 1000),
+                ("3^6*5*23*29*137*547*1093", 23519, 340943, 1000), ("3^6*5*23*29*137*547*1093", 205987, 238751, 1000),
+                ("3^2*7^2*13*19^4*127*151*911", 185287, 401981, 1000), ("3^2*7^2*13*19^4*127*151*911", 361, 370157, 1000),
+                ("3^10*11*17*23*67*107*401*3851", 6612353, 2386837, 100), ("3^10*11*17*23*67*107*401*3851", 5053289, 2341651, 100),
+                ("3^10*5*23*89*107*3203*3851", 9214417, 6630143, 100), ("3^10*5*23*89*107*3203*3851", 5831167, 8604437, 100)]
+    npos = npos192 = 0
+    for gtxt, u0, u2, P0 in POSITIFS:
+        f = {}
+        for tt in gtxt.split("*"):
+            p, _, e = tt.partition("^"); f[int(p)] = int(e or 1)
+        G = math.prod(p ** e for p, e in f.items()); S = math.prod((p ** (e + 1) - 1) // (p - 1) for p, e in f.items())
+        s0, s2 = int(sg[u0]), int(sg[u2])
+        Emax = int(1e7 * G * G // S); Evrai = 0
+        if Emax >= 1 << 63:
+            Evrai, Emax = Emax, (1 << 63) - 1
+        n = L.t_couple(G, S, u0, s0, u2, s2, P0, 200, Emax, *hl(Evrai), buf, 4096, ctypes.byref(nt))
+        emis = [buf[i] for i in range(min(n, 4096))]
+        ref, ntr = ref_couple(G, S, u0, s0, u2, s2, P0, 200, Emax, Evrai)
+        verifie(len(ref) > 0, f"{nom} cas positif G={gtxt} u0={u0} u2={u2} : la reference n'emet rien")
+        verifie(sorted(emis) == sorted(ref), f"{nom} cas positif G={gtxt} u0={u0} u2={u2} : noyau {emis} / reference {ref}")
+        verifie(nt.value == ntr, f"{nom} cas positif G={gtxt} u0={u0} u2={u2} : p testes {nt.value} / reference {ntr}")
+        npos += len(ref)
+        al = G * (s0 * u2 + s2 * u0) - S * s0 * s2; be = s0 * (G * u2 - S * s2)
+        npos192 += abs(u0 * be + al * u2) >= 1 << 127
+    print(f"     cas positifs ({nom}) : {len(POSITIFS)} couples, {npos} p emis, dont {npos192} couples avec |X| >= 2^127", flush=True)
     print(f"  5. 192 bits ({nom}) : {nv} verifications arithmetiques ; {ncomp} grands couples compares "
           f"({ngros} avec |X| >= 2^127, {nalpha} avec alpha >= 2^96, {nemis} p emis, {n0} rendus au C), "
           f"{time.time() - t0:.0f} s", flush=True)
