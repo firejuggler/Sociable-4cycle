@@ -9,13 +9,15 @@
 // Theoreme 2 exact et primalite de p sont aussi faits ici ; les p gardes (rares) sont rendus a Python,
 // qui refait CHAQUE couple (u0, u2, p) en C (apparie_couples_p : theoreme 2, primalite, theoreme 1).
 //
-// Domaine (controle par apparie_graines.py, sinon chemin C habituel) : G < 2^44, S < 2^46 et, avec bG, bS,
+// Domaine (controle par apparie_graines.py, sinon chemin C habituel) : G, S < 2^63 et, avec bG, bS,
 // bu, bs les tailles en bits de G, S, max u, max sigma(u) :
-//   bu + bs + max(bG+bu, bS+bs) <= 125,  bG + bs + 2*bu + 1 <= 125,  bu <= 31,  bs <= 33
-// (tout tient alors en entiers 128 bits ; u jusqu'a ~2^30 pour les petits G).
+//   bs + max(bG+bu, bS+bs) <= 125,  bG + bs + bu + 1 <= 125,  bu <= 31,  bs <= 33
+// (beta et alpha tiennent en 128 bits ; X = u0*beta + alpha*u2 est pris sur 192 bits quand il le faut :
+// G jusqu'a 2^62 a u = 10^7, au lieu de ~2^46 avec X sur 128 bits).
 // E < 2^63 est teste en 64 bits. Mode hybride (ag_emax_vrai) : quand K*G^2/S >= 2^63 (G au-dela de ~1,7e12),
 // les p avec 2^63 <= E <= K*G^2/S < 2^127 sont testes en 128 bits et rendus avec le bit 63 leve.
-// Un couple hors domaine (alpha >= 2^96, P0 >= 2^30, p >= 2^62) est rendu avec p = 0 : Python le fait en C.
+// Un couple hors domaine (P0 >= 2^30, p >= 2^62) est rendu avec p = 0 : Python le fait en C. Depuis la
+// version « alpha », les couples avec alpha >= 2^96 (grands G) sont traites ici (au plus un p chacun).
 //
 // GPU :  nvcc -O3 -arch=sm_120 -maxrregcount=64 -Xcompiler -fPIC -shared -o libapparie_gpu.so apparie_gpu.cu
 //         (-maxrregcount=64 : 96 registres par fil sinon, occupation 33 % ; mesure RTX 50 : 1,32 fois plus rapide)
@@ -200,12 +202,40 @@ HD bool div_petit64(uint64_t n, uint64_t a, uint64_t *q, uint64_t *r) {
 // Ce decoupage sert au GPU : chaque fil enchaine « prendre un couple » et « un pas », sans attendre les
 // 31 autres fils de son warp (avant : la boucle des p d'un seul fil immobilisait tout le warp).
 // mode : 0 = pas de couple en cours, 1 = E < 2^63 (64 bits), 2 = 2^63 <= E <= Evrai (128 bits, hybride).
-struct Etat { int mode, v2X, v2L; uint64_t a, p, c, xl, xh, g0; u128 E, al; };
+struct Etat { int mode, v2X, v2L; uint64_t a, p, c, xl, xh, xx, g0; u128 E, al; };   // Xa = xx:xh:xl (192 bits)
 
 HD u128 mul64x32(uint64_t a, uint32_t b) {         // a * b exact (< 2^96), en deux produits 32 x 32 -> 64
     uint64_t lo = (uint64_t)(uint32_t)a * b;
     uint64_t hi = (a >> 32) * (uint64_t)b;
     return ((u128)hi << 32) + lo;
+}
+
+// a * b exact sur 192 bits (w2:w1:w0)
+HD void mul128x64(u128 a, uint64_t b, uint64_t &w0, uint64_t &w1, uint64_t &w2) {
+    u128 lo = (u128)(uint64_t)a * b;
+    u128 hi = (u128)(uint64_t)(a >> 64) * b + (uint64_t)(lo >> 64);
+    w0 = (uint64_t)lo; w1 = (uint64_t)hi; w2 = (uint64_t)(hi >> 64);
+}
+// Xa * 2^-128 mod n (n impair < 2^63, n >= 1), Xa = x2:x1:x0 sur 192 bits : deux REDC et une addition
+// (Xa = x0 + x1*2^64 + x2*2^128, donc Xa*2^-128 = (x0*2^-64 + x1)*2^-64 + x2). Le facteur 2^-128 est
+// inversible modulo n : le test « = 0 » de la chaine reste exact.
+HD uint64_t xred64(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t n, uint64_t q) {
+    if (n == 1) return 0;
+    uint64_t r = redc((u128)x0, n, q);                              // < n
+    r = redc((u128)r + x1, n, q);                                   // T < n + 2^64 <= n * 2^64 (n >= 2)
+    uint64_t c = x2 < n ? x2 : x2 % n;
+    r += c;                                                         // r, c < n < 2^63 : pas de debordement
+    return r >= n ? r - n : r;
+}
+// meme chose pour n impair < 2^127 (suite 128 bits)
+HD u128 xred128(uint64_t x0, uint64_t x1, uint64_t x2, u128 n, uint64_t q) {
+    u128 r = redc128(x0, x1, 0, n, q);                              // < 2^64 + n
+    if (r >= n) r %= n;                                             // seulement si n < 2^64
+    r = redc128((uint64_t)r, (uint64_t)(r >> 64), 0, n, q);         // T = r < n
+    if (r >= n) r -= n;
+    u128 c = (u128)x2 < n ? (u128)x2 : (u128)x2 % n;
+    r += c;                                                         // < 2n < 2^128
+    return r >= n ? r - n : r;
 }
 
 template <typename F>
@@ -233,9 +263,21 @@ HD void init_couple(int64_t u0, int64_t s0, int64_t u2, uint64_t G, uint64_t s2,
     if (al >> 64) {
         // alpha >= 2^64 (gros G) : E augmente de alpha > 2^63 a chaque p ; sans mode hybride un seul p est
         // possible, p = max(floor(-beta/alpha) + 1, P0).
-        if ((al >> 96) || (P0 >> 30)) { emit(0); return; }           // hors domaine : couple entier en C
+        if (P0 >> 30) { emit(0); return; }                         // hors domaine : couple entier en C
         uint64_t qg; u128 rg;
-        if ((u128)al * P0 > nb) { pmin = P0; E0 = (i128)((u128)al * P0) - (i128)nb; }   // sans division
+        if (al >> 96) {
+            // alpha >= 2^96 (G au-dela de ~2^56) : autrefois rendu au C (GMP, lent : c'etait l'essentiel du
+            // temps des G de 2^57 a 2^62). E augmente de alpha a chaque p et la borne (Evrai, ou Emax) est bien
+            // plus petite que alpha (K*G^2/S ~ 2^84 pour G = 2^62) : au plus UN p. Division 128 bits, rare.
+            const u128 ua = (u128)al;                              // < 2^125 (domaine : bG + bs + bu + 1 <= 125)
+            const u128 borne = Evrai ? Evrai : (u128)Emax;         // < 2^127
+            u128 t = nb / ua + 1;                                  // nb < 2^127 -> t < 2^31
+            if (t < P0) {                                          // pmin = P0 : E0 = alpha*P0 - nb, sans debordement
+                if (ua > (borne + nb) / P0) return;                // E0 > borne : aucun p (borne + nb < 2^128)
+                pmin = P0; E0 = (i128)(ua * P0 - nb);              // <= borne < 2^127
+            } else { pmin = (uint64_t)t; E0 = (i128)(ua - nb % ua); }   // alpha*t - nb = alpha - reste
+        }
+        else if ((u128)al * P0 > nb) { pmin = P0; E0 = (i128)((u128)al * P0) - (i128)nb; }   // sans division
         else if (div_petit(nb, (u128)al, &qg, &rg)) {              // t = qg + 1 >= P0 ici
             pmin = qg + 1; E0 = al - (i128)rg;                     // E0 = alpha*pmin - nb = alpha - reste
         } else {
@@ -282,10 +324,25 @@ HD void init_couple(int64_t u0, int64_t s0, int64_t u2, uint64_t G, uint64_t s2,
     //   E1 | M0   <=>  la chaine de reductions de Montgomery modulo E1 finit a 0
     //                  (chaque REDC multiplie par 2^-64, inversible modulo E1 : le test « = 0 » est exact).
     // Le pgcd g0 n'est calcule que si le test passe avec u2 a sa place (u2 est un multiple de g0).
-    i128 X = (i128)u0 * be + al * u2;
-    u128 Xa = (u128)(X < 0 ? -X : X);
-    e.xh = (uint64_t)(Xa >> 64); e.xl = (uint64_t)Xa;
-    e.v2X = (Xa == 0 ? 1000 : (e.xl ? ctz64(e.xl) : 64 + ctz64(e.xh))) + 2 * ctz64(G) + ctz64(s2);
+    // X = u0*beta + alpha*u2 = alpha*u2 - u0*nb : sur 128 bits si les deux produits y tiennent (cas des
+    // G jusqu'a ~2^44 a u = 10^7), sinon sur 192 bits (G jusqu'a 2^62).
+    if (!((u128)al >> 95) && !(nb >> 95) && !((uint64_t)u0 >> 31) && !((uint64_t)u2 >> 31)) {
+        i128 X = (i128)u0 * be + al * u2;
+        u128 Xa = (u128)(X < 0 ? -X : X);
+        e.xh = (uint64_t)(Xa >> 64); e.xl = (uint64_t)Xa; e.xx = 0;
+    } else {
+        uint64_t a0, a1, a2, b0, b1, b2;
+        mul128x64((u128)al, (uint64_t)u2, a0, a1, a2);              // alpha*u2 < 2^190
+        mul128x64(nb, (uint64_t)u0, b0, b1, b2);                    // u0*nb < 2^190
+        bool ge = a2 != b2 ? a2 > b2 : (a1 != b1 ? a1 > b1 : a0 >= b0);
+        if (!ge) { uint64_t t; t = a0; a0 = b0; b0 = t; t = a1; a1 = b1; b1 = t; t = a2; a2 = b2; b2 = t; }
+        uint64_t d0 = a0 - b0, c0 = a0 < b0;                        // |X| = a - b, avec retenues
+        uint64_t d1 = a1 - b1 - c0, c1 = (a1 < b1) || (a1 - b1 < c0);
+        uint64_t d2 = a2 - b2 - c1;
+        e.xl = d0; e.xh = d1; e.xx = d2;
+    }
+    e.v2X = (!(e.xl | e.xh | e.xx) ? 1000 : (e.xl ? ctz64(e.xl) : (e.xh ? 64 + ctz64(e.xh) : 128 + ctz64(e.xx))))
+            + 2 * ctz64(G) + ctz64(s2);
     e.v2L = e.v2X + ctz64((uint64_t)u2);
 }
 
@@ -299,8 +356,11 @@ HD void pas_couple(Etat &e, uint64_t G, uint64_t u0, uint64_t s0, uint64_t u2, u
         if (k <= e.v2L) {
             uint64_t E1 = E >> k;
             uint64_t q = ninv64(E1);
-            uint64_t r = redc((u128)e.xl, E1, q) + (e.xh < E1 ? e.xh : e.xh % E1);   // = Xa * 2^-64 mod E1
-            if (r >= E1) r -= E1;
+            uint64_t r;
+            if (!e.xx) {
+                r = redc((u128)e.xl, E1, q) + (e.xh < E1 ? e.xh : e.xh % E1);   // = Xa * 2^-64 mod E1
+                if (r >= E1) r -= E1;
+            } else r = xred64(e.xl, e.xh, e.xx, E1, q);                // = Xa * 2^-128 mod E1
             if (r) r = redc((u128)r * G, E1, q);
             if (r) r = redc((u128)r * G, E1, q);
             if (r) r = redc((u128)r * s2, E1, q);
@@ -334,8 +394,11 @@ HD void pas_couple(Etat &e, uint64_t G, uint64_t u0, uint64_t s0, uint64_t u2, u
         if (k <= e.v2L) {
             u128 E1 = E >> k;
             uint64_t q = ninv64((uint64_t)E1);
-            u128 r = redc128(e.xl, e.xh, 0, E1, q);                // = Xa * 2^-64 mod E1
-            if (r >= E1) r %= E1;                                  // seulement si E1 < 2^63
+            u128 r;
+            if (!e.xx) {
+                r = redc128(e.xl, e.xh, 0, E1, q);                 // = Xa * 2^-64 mod E1
+                if (r >= E1) r %= E1;                              // seulement si E1 < 2^63
+            } else r = xred128(e.xl, e.xh, e.xx, E1, q);           // = Xa * 2^-128 mod E1
             if (r) r = mr128(r, G, E1, q);
             if (r) r = mr128(r, G, E1, q);
             if (r) r = mr128(r, s2, E1, q);
@@ -347,7 +410,7 @@ HD void pas_couple(Etat &e, uint64_t G, uint64_t u0, uint64_t s0, uint64_t u2, u
             }
         }
         if (e.c >= maxp) { e.mode = 0; return; }
-        e.E = E + e.al; e.p++; e.c++;                              // E <= Evrai < 2^127, alpha < 2^96
+        e.E = E + e.al; e.p++; e.c++;                              // E <= Evrai < 2^127, alpha < 2^125 : < 2^128
         if (e.E > Evrai) e.mode = 0;
     }
 }

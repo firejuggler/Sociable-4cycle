@@ -9,6 +9,11 @@ void t_redc128(uint64_t T0, uint64_t T1, uint64_t T2, uint64_t nh, uint64_t nl, 
 void t_mr128(uint64_t ah, uint64_t al, uint64_t b, uint64_t nh, uint64_t nl, uint64_t *rh, uint64_t *rl) {
     u128 n = mk(nh, nl); u128 r = mr128(mk(ah, al), b, n, ninv64((uint64_t)n)); *rh = (uint64_t)(r >> 64); *rl = (uint64_t)r;
 }
+uint64_t t_xred64(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t n) { return xred64(x0, x1, x2, n, ninv64(n)); }
+void t_xred128(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t nh, uint64_t nl, uint64_t *rh, uint64_t *rl) {
+    u128 n = mk(nh, nl); u128 r = xred128(x0, x1, x2, n, ninv64((uint64_t)n)); *rh = (uint64_t)(r >> 64); *rl = (uint64_t)r;
+}
+void t_mul128x64(uint64_t ah, uint64_t al, uint64_t b, uint64_t *w0, uint64_t *w1, uint64_t *w2) { mul128x64(mk(ah, al), b, *w0, *w1, *w2); }
 uint64_t t_redc(uint64_t Th, uint64_t Tl, uint64_t n) { return redc(mk(Th, Tl), n, ninv64(n)); }
 int t_div_petit(uint64_t nh, uint64_t nl, uint64_t ah, uint64_t al, uint64_t *q, uint64_t *rh, uint64_t *rl) {
     u128 r; int ok = div_petit(mk(nh, nl), mk(ah, al), q, &r); *rh = (uint64_t)(r >> 64); *rl = (uint64_t)r; return ok;

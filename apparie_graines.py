@@ -393,13 +393,15 @@ def _passe(g, G, Gv, S, Uu, Ss, jx, lo, n, Emax, Evrai, st, cyc, t0, noyau_seul=
         # domaine du noyau (128 bits) : avec bG, bS, bu, bs les tailles en bits de G, S, max u, max sigma(u),
         # |beta| < 2^(bs + max(bG+bu, bS+bs)), alpha < 2^(bG+bs+bu+1) et X = u0*beta + alpha*u2 doit tenir
         # dans un i128 : bu + bs + max(bG+bu, bS+bs) <= 125 et bG + bs + 2*bu + 1 <= 125.
+        # Depuis la version 192 bits, seuls beta et alpha doivent tenir en 128 bits (X est pris sur 192 bits) :
+        # bs + max(bG+bu, bS+bs) <= 125 et bG + bs + bu + 1 <= 125 (G, S < 2^63 : entiers 64 bits signes du noyau).
         # (Ancienne borne fixe G < 2^44, S < 2^46, u < 2^24, s < 2^26 : un cas particulier.) Les petits G
         # passent ainsi sur GPU jusqu'a u ~ 2^30 au lieu de 2^24 = 1.68e7.
         dans = False
-        if gp and len(Ss) and Emax < 1 << 63 and tot > 0 and Gv < 1 << 44 and S < 1 << 46 and len(Uu) < 1 << 31:
+        if gp and len(Ss) and Emax < 1 << 63 and tot > 0 and Gv < 1 << 63 and S < 1 << 63 and len(Uu) < 1 << 31:
             bG, bS = int(Gv).bit_length(), int(S).bit_length()
             bu, bs = int(Uu.max()).bit_length(), int(Ss.max()).bit_length()
-            dans = bu + bs + max(bG + bu, bS + bs) <= 125 and bG + bs + 2 * bu + 1 <= 125 and bu <= 31 and bs <= 33
+            dans = bs + max(bG + bu, bS + bs) <= 125 and bG + bs + bu + 1 <= 125 and bu <= 31 and bs <= 33
         if noyau_seul and not dans:
             st["hors_noyau"] = 1                           # --etendu : pas de repli sur le chemin C (trop lent)
             return g, cyc, st
@@ -564,7 +566,7 @@ def _chercher_etendu(g, G, Gv, S, h, Uu, Ss, Y, Emax, Evrai, st, cyc):
     U, P0, V, X = P["U"], P["P0"], P["ext"], P["ext_max"]
     N = len(Uu)
     # domaine du noyau (voir _passe) avec bs <= bu + 2 : la borne de v*q est abaissee pour les gros G
-    bu = min(31, (121 - int(S).bit_length()) // 3, (122 - int(Gv).bit_length()) // 3)
+    bu = min(31, (121 - int(S).bit_length()) // 2, (122 - int(Gv).bit_length()) // 2)
     X = min(X, (1 << bu) - 1)
     st["ext_vq_max"] = X
     if X <= U:
@@ -699,6 +701,9 @@ def G_hors_catalogue(Gmax, deja):
     return [fmt({int(p): e for p, e in sympy.factorint(g).items()}) for g in c]
 
 
+MEMBRE = __import__("re").compile(r"^\s*\d*\s*=\s*\d[\d^*\s]*$")   # « n=factorisation » ou « =factorisation » (FZ)
+
+
 def G_des_paires(fichiers, gmin, gmax):
     """[(G, nombre de paires)] : parties communes exactes (memes premiers, memes exposants) des paires."""
     import gzip
@@ -714,8 +719,8 @@ def G_des_paires(fichiers, gmin, gmax):
             for l in fh:
                 if l.startswith("!"):
                     l = l[1:]                          # FZ : ligne d'origine gardee telle quelle
-                if "=" not in l:
-                    continue
+                if "=" not in l or not MEMBRE.match(l):
+                    continue                           # pas un membre (ex. credits « -=[SG]=- » : decalait les paires)
                 if prev is None:
                     prev = l
                     continue

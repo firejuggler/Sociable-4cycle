@@ -62,6 +62,9 @@ def preparer(L):
     L.t_div_petit64.argtypes = [u64, u64, P64, P64]; L.t_div_petit64.restype = ctypes.c_int
     L.t_mul64x32.argtypes = [u64, ctypes.c_uint32, P64, P64]
     L.t_premier64.argtypes = [u64]; L.t_premier64.restype = ctypes.c_int
+    L.t_xred64.argtypes = [u64] * 4; L.t_xred64.restype = u64
+    L.t_xred128.argtypes = [u64] * 5 + [P64, P64]
+    L.t_mul128x64.argtypes = [u64] * 3 + [P64] * 3
     i64 = ctypes.c_int64
     L.t_couple.argtypes = [i64] * 6 + [u64] * 5 + [P64, ctypes.c_int, P64]; L.t_couple.restype = ctypes.c_int
     return L
@@ -362,7 +365,7 @@ def section4(U=100000, P0=1000, maxp=200, K=1e7):
     for nomL, Lk in LIBS:
         perdus = 0
         for g, S, u0, s0, u2, s2, p, Emax in graines:
-            if g >= 1 << 44 or S >= 1 << 46:               # hors du domaine du noyau (chemin C seul)
+            if g >= 1 << 63 or S >= 1 << 63:               # hors du domaine du noyau (chemin C seul)
                 continue
             Ev = 0
             if Emax >= 1 << 63:
@@ -372,7 +375,7 @@ def section4(U=100000, P0=1000, maxp=200, K=1e7):
             if p not in em and 0 not in em:
                 perdus += 1
                 verifie(False, f"rappel noyau {nomL} : p={p} non emis pour G={g} u0={u0} u2={u2}")
-        nd = sum(1 for x in graines if x[0] < 1 << 44 and x[1] < 1 << 46)
+        nd = sum(1 for x in graines if x[0] < 1 << 63 and x[1] < 1 << 63)
         print(f"     noyau {nomL} : {nd - perdus}/{nd} graines du catalogue emettent leur p", flush=True)
     L = os.path.join(ICI, "Gcat.txt")
     open(L, "w").write("".join(g + "\n" for g in sorted(set(attendus.values()))))
@@ -394,6 +397,96 @@ def sig_int(n):
     return int(divisor_sigma(n))
 
 
+
+# ------------------------------------------------------------------ 5. X sur 192 bits, alpha >= 2^96 (grands G)
+def section5(L, nom, ncouples=4000):
+    import numpy as np
+    t0 = time.time()
+    R2 = 1 << 128
+    nv = 0
+    w = [u64() for _ in range(3)]
+    for k in range(20000):
+        n = random.choice([1, 3, random.randrange(1, 1 << 20) | 1, random.randrange(1, 1 << 62) | 1,
+                           ((1 << 63) - 1), random.randrange(1 << 62, 1 << 63) | 1])
+        bx = random.choice([64, 65, 128, 129, 170, 190, 192])
+        x = random.randrange(0, 1 << bx)
+        if k % 7 == 0: x = (1 << bx) - 1
+        x0, x1, x2 = x & (2**64 - 1), (x >> 64) & (2**64 - 1), x >> 128
+        r = L.t_xred64(x0, x1, x2, n)
+        att = 0 if n == 1 else x * pow(R2, -1, n) % n
+        verifie(r == att, f"{nom} xred64 x={x} n={n} : {r} / {att}"); nv += 1
+        n2 = random.choice([n, random.randrange(1, 1 << 64) | 1, random.randrange(1 << 64, 1 << 127) | 1,
+                            (1 << 127) - 1, random.randrange(1 << 126, 1 << 127) | 1])
+        rh, rl = u64(), u64()
+        L.t_xred128(x0, x1, x2, *hl(n2), ctypes.byref(rh), ctypes.byref(rl))
+        r = (rh.value << 64) | rl.value
+        att = 0 if n2 == 1 else x * pow(R2, -1, n2) % n2
+        verifie(r == att, f"{nom} xred128 x={x} n={n2} : {r} / {att}"); nv += 1
+        a = random.randrange(0, 1 << 128); b = random.randrange(0, 1 << 64)
+        L.t_mul128x64(*hl(a), b, *[ctypes.byref(v) for v in w])
+        verifie(w[0].value + (w[1].value << 64) + (w[2].value << 128) == a * b, f"{nom} mul128x64 {a} {b}"); nv += 1
+    U = 10 ** 7
+    global SG5
+    if "SG5" not in globals():
+        SG5 = np.zeros(U + 1, dtype=np.int64)
+        for d in range(1, U + 1):
+            SG5[d::d] += d
+    sg = SG5
+    u = np.arange(1, U + 1); y = u / sg[1:]; o = np.argsort(y); ys, us = y[o], u[o]
+    Gs = ["3^10*5*23*179*3851", "3^6*5*23*29*137*547*1093", "3^4*5*11^4*179*241*3221", "3^2*7^4*11*13*467*2801",
+          "3^6*7*17*41*137*547*1093", "3^10*5*23*107*269*3851", "3^2*7^2*13^2*19*61^2*97*1861",
+          "3^6*5*11*17*23*137*547*1093", "3^10*11*13*17*23*107*269*3851*2689",
+          "3^10*23*3851*5*29391701", "3^10*23*3851*5*11021887", "3^10*23*3851*5*44087591", "3^10*23*3851*5*29*1520287",
+          "3^10*23*3851*5*107*412037", "3^10*23*3851*5*29*380071", "3^10*11*17*23*67*107*401*3851"]
+    buf = (u64 * 4096)(); nt = u64()
+    ncomp = n0 = ngros = nalpha = nemis = 0
+    for k in range(ncouples):
+        gtxt = random.choice(Gs)
+        f = {}
+        for tt in gtxt.split("*"):
+            p, _, e = tt.partition("^"); f[int(p)] = int(e or 1)
+        G = math.prod(p ** e for p, e in f.items()); S = math.prod((p ** (e + 1) - 1) // (p - 1) for p, e in f.items())
+        if G >= 1 << 63 or S >= 1 << 63:
+            continue
+        h = S / G
+        P0 = random.choice([100, 1000])
+        while True:
+            u2 = random.randrange(1, U)
+            if gcd(u2, G) == 1:
+                break
+        tq = h - u2 / sg[u2]
+        # fenetre elargie (x 30) : beaucoup de couples a petit p, donc a grand alpha (alpha ~ G*s2*u0/p)
+        lo, hi = np.searchsorted(ys, tq), np.searchsorted(ys, tq + 30 * tq / P0 * 1.000001)
+        if hi <= lo:
+            continue
+        u0 = int(us[random.randrange(lo, hi)])
+        if gcd(u0, G) != 1:
+            continue
+        s0, s2 = int(sg[u0]), int(sg[u2])
+        Emax = int(1e7 * G * G // S); Evrai = 0
+        if Emax >= 1 << 63:
+            Evrai, Emax = Emax, (1 << 63) - 1
+        if Evrai >= 1 << 127:
+            continue
+        maxp = random.choice([5, 200])
+        al = G * (s0 * u2 + s2 * u0) - S * s0 * s2; be = s0 * (G * u2 - S * s2)
+        if abs(u0 * be + al * u2) >= 1 << 127:
+            ngros += 1
+        if al >= 1 << 96:
+            nalpha += 1
+        n = L.t_couple(G, S, u0, s0, u2, s2, P0, maxp, Emax, *hl(Evrai), buf, 4096, ctypes.byref(nt))
+        emis = [buf[i] for i in range(min(n, 4096))]
+        if 0 in emis:
+            n0 += 1
+            continue
+        ref, ntr = ref_couple(G, S, u0, s0, u2, s2, P0, maxp, Emax, Evrai)
+        verifie(sorted(emis) == sorted(ref), f"{nom} grand couple G={gtxt} u0={u0} u2={u2} P0={P0} : noyau {emis} / reference {ref}")
+        verifie(nt.value == ntr, f"{nom} grand couple G={gtxt} u0={u0} u2={u2} : p testes {nt.value} / reference {ntr}")
+        ncomp += 1; nemis += len(ref)
+    print(f"  5. 192 bits ({nom}) : {nv} verifications arithmetiques ; {ncomp} grands couples compares "
+          f"({ngros} avec |X| >= 2^127, {nalpha} avec alpha >= 2^96, {nemis} p emis, {n0} rendus au C), "
+          f"{time.time() - t0:.0f} s", flush=True)
+
 if __name__ == "__main__":
     os.chdir(RACINE)
     print("tests croises apparie_graines / apparie_gpu", flush=True)
@@ -402,6 +495,7 @@ if __name__ == "__main__":
         LIBS.append((nom, L))
         section1(L, nom)
         section2(L, nom, 3000 if A.rapide else 20000)
+        section5(L, nom, 1000 if A.rapide else 4000)
     if not A.rapide:
         section3()
         section4()
